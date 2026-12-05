@@ -1,0 +1,1146 @@
+/*
+ * Copyright (C) 2018-2024 The Android Open Source Project
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *      http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+#define LOG_TAG "NetBpfLoad"
+
+#include <algorithm>
+#include <arpa/inet.h>
+#include <bpf/btf.h>
+#include <bpf/libbpf.h>
+#include <dirent.h>
+#include <elf.h>
+#include <errno.h>
+#include <error.h>
+#include <fcntl.h>
+#include <inttypes.h>
+#include <iostream>
+#include <linux/unistd.h>
+#include <log/log.h>
+#include <net/if.h>
+#include <optional>
+#include <span>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <string>
+#include <sys/mman.h>
+#include <sys/socket.h>
+#include <sys/stat.h>
+#include <sys/types.h>
+#include <sys/utsname.h>
+#include <sys/wait.h>
+#include <sysexits.h>
+#include <unistd.h>
+#include <unordered_map>
+#include <vector>
+
+#include <android-base/cmsg.h>
+#include <android-base/file.h>
+#include <android-base/logging.h>
+#include <android-base/macros.h>
+#include <android-base/properties.h>
+#include <android-base/scopeguard.h>
+#include <android-base/stringprintf.h>
+#include <android-base/strings.h>
+#include <android-base/unique_fd.h>
+#include <android/api-level.h>
+
+#include <com_android_tethering_readonly_flags.h>
+
+#include "BpfSyscallWrappers.h"
+#include "bpf/ElfObject.h"
+#include "bpf/BpfUtils.h"
+#include "bpf_map_def.h"
+
+using android::base::borrowed_fd;
+using android::base::GetIntProperty;
+using android::base::GetProperty;
+using android::base::InitLogging;
+using android::base::KernelLogger;
+using android::base::SetProperty;
+using android::base::Split;
+using android::base::unique_fd;
+using std::optional;
+using std::span;
+using std::string;
+using std::vector;
+using std::chrono::duration_cast;
+using std::chrono::milliseconds;
+using std::chrono::steady_clock;
+
+namespace android {
+namespace bpf {
+
+// This verifies the macro and the C++ api are in sync, and that they're compile time known.
+constexpr auto useLibBpf = COM_ANDROID_TETHERING_READONLY_FLAGS_USE_LIBBPF;
+static_assert(std::is_same<decltype(useLibBpf), const bool>::value, "useLibBpf must be a boolean.");
+static_assert(useLibBpf == com::android::tethering::readonly::flags::use_libbpf(), "useLibBpf flag mismatch");
+
+// Due to support for RiscV not yet having been released,
+// there is no minimum supported api level for it.
+//
+// Thus in //build/soong/cc/api_level.go
+//   MinApiForArch(riscv64)
+// will return FutureApiLevel which results in
+// __ANDROID_API__ == __ANDROID_MIN_SDK_VERSION__ == 10000
+//
+// Normally __ANDROID_API__ is 'min_sdk_version = 31' from Android.bp
+#if defined(__riscv)
+static_assert(__ANDROID_API__ == 10000, "TODO: add proper mainline riscv support");
+#else
+static_assert(__ANDROID_API__ == 31, "NetBpfLoad must be compiled for 31/S");
+#endif
+
+#ifndef __ANDROID_APEX__
+#error "NetBpfLoad must be compiled into the Tethering Mainline Module APEX"
+#endif
+
+// We want to be able to run time enforce minimum kernel versions,
+// which means we can't just assume the minimum applies,
+// for this reason the value of 'minSupportedKernelVer'
+// should be 0 for APEX/mainline builds.
+static_assert(!minSupportedKernelVer, "NetBpfLoad must not assume min kver");
+
+static unsigned int page_size = static_cast<unsigned int>(getpagesize());
+static bool hasKtimeGetBootNs = true;  // required on 5.10+, tested down below for earlier kernels
+
+struct codeSection {
+    const char* const program_name;
+    const struct bpf_prog_def* const prog_def;
+};
+
+static bool readCodeSections(const ElfObject& elfObj, vector<codeSection>& cs) {
+    int entries = elfObj.SHsize();
+
+    span<const struct bpf_prog_def> pd;
+    if (!elfObj.readSectionByName(".android_progs", pd)) return false;
+    vector<const char*> progDefNames;
+    if (!pd.empty() && !elfObj.getSectionSymNames(".android_progs", progDefNames)) return false;
+
+    for (int i = 0; i < entries; i++) {
+        const char* const name = elfObj.getStr(elfObj.SH(i).sh_name);
+        if (!name) return false;
+
+        // all we want to process is sections FOO/BAR, but:
+        // - section 0 has an empty name (experimentally observed)
+        // - .relFOO/BAR would break us later (relocations)
+        // - 'license' is special, but doesn't have a /
+        if (name[0] == '.') continue;
+
+        // Find the first slash
+        const char* first_slash = strchr(name, '/');
+
+        // Ignore sections without a /  (basically 'license' section)
+        if (!first_slash) continue;
+
+        string sanitizedName = name;
+        sanitizedName[first_slash - name] = '_';
+
+        if (strchr(sanitizedName.c_str(), '/')) abort(); // There should only be one!
+
+        auto s = elfObj.getSectionByIdx(i);
+        if (s.empty()) {
+            if (elfObj.SH(i).sh_size > 0) return false;
+            continue;  // likely impossible
+        }
+        ALOGV("Loaded code section %d (%s)", i, sanitizedName.c_str());
+
+        vector<const char*> csSymNames;
+        if (!elfObj.getSectionSymNames(name, csSymNames, STT_FUNC)) return false;
+        if (csSymNames.empty()) continue;
+        const char* const program_name = csSymNames[0];
+        string prog_def_name = string(program_name) + "_def";
+        const struct bpf_prog_def* prog_def = nullptr;
+        for (size_t j = 0; j < progDefNames.size(); ++j) {
+            if (prog_def_name == progDefNames[j]) {
+                prog_def = &pd[j];
+                break;
+            }
+        }
+
+        if (!prog_def) abort();
+
+        cs.push_back({
+            .program_name = program_name,
+            .prog_def = prog_def,
+        });
+    }
+    return true;
+}
+
+static unsigned int sanitizeMapFlags(unsigned int map_flags) {
+    if (!isAtLeastKernelVersion(5, 10)) map_flags &= ~BPF_F_MMAPABLE;
+    return map_flags;
+}
+
+// Duplicates and stores the kernel_stats_map fd during BPF object loading.
+// Entries are written to this map once the object is loaded.
+// Note: We cannot reopen this BPF map later because of sepolicy limitations.
+static unique_fd bpfKernelStatsMapFd;
+
+static bool pinMap(const borrowed_fd& fd, const struct bpf_map_def& mapDef) {
+        int ret;
+        if (mapDef.create_location[0]) {
+            ret = bpfFdPin(fd, mapDef.create_location);
+            if (ret) {
+                const int err = errno;
+                ALOGE("create %s -> %d [%d:%s]", mapDef.create_location, ret, err, strerror(err));
+                return false;
+            }
+            ret = renameat2(AT_FDCWD, mapDef.create_location,
+                            AT_FDCWD, mapDef.pin_location, RENAME_NOREPLACE);
+            if (ret) {
+                const int err = errno;
+                ALOGE("rename %s %s -> %d [%d:%s]", mapDef.create_location, mapDef.pin_location, ret,
+                      err, strerror(err));
+                return false;
+            }
+        } else {
+            ret = bpfFdPin(fd, mapDef.pin_location);
+            if (ret) {
+                const int err = errno;
+                ALOGE("pin %s -> %d [%d:%s]", mapDef.pin_location, ret, err, strerror(err));
+                return false;
+            }
+        }
+        ret = chmod(mapDef.pin_location, mapDef.mode);
+        if (ret) {
+            const int err = errno;
+            ALOGE("chmod(%s, 0%o) = %d [%d:%s]", mapDef.pin_location, mapDef.mode, ret, err,
+                  strerror(err));
+            return false;
+        }
+        ret = chown(mapDef.pin_location, (uid_t)mapDef.uid, (gid_t)mapDef.gid);
+        if (ret) {
+            const int err = errno;
+            ALOGE("chown(%s, %u, %u) = %d [%d:%s]", mapDef.pin_location, mapDef.uid, mapDef.gid,
+                  ret, err, strerror(err));
+            return false;
+        }
+
+        if (!strcmp(mapDef.pin_location, "/sys/fs/bpf/tethering/map_test_kernel_stats_map")) {
+            bpfKernelStatsMapFd = unique_fd(fcntl(fd.get(), F_DUPFD_CLOEXEC, 0));
+            if (!bpfKernelStatsMapFd.ok()) {
+                const int err = errno;
+                ALOGE("fcntl(%d, F_DUPFD_CLOEXEC, 0) failed [%d:%s]", fd.get(), err, strerror(err));
+                return false;
+            }
+        }
+
+        if (isAtLeastKernelVersion(4, 14)) {
+            int mapId = bpfGetFdMapId(fd);
+            if (mapId == -1) {
+                const int err = errno;
+                ALOGE("bpfGetFdMapId failed, errno: %d", err);
+                return false;
+            }
+            if (!isUser) ALOGD("map %s id %d", mapDef.pin_location, mapId);
+        }
+        return true;
+}
+
+static enum bpf_map_type sanitizeMapType(enum bpf_map_type type) {
+    if (type == BPF_MAP_TYPE_DEVMAP_HASH && !isAtLeastKernelVersion(5, 4)) {
+        // On Linux Kernels older than 5.4 this map type doesn't exist, but it can kind
+        // of be approximated: HASH has the same userspace visible api.
+        // However it cannot be used by ebpf programs in the same way.
+        // Since bpf_redirect_map() only requires 4.14, a program using a DEVMAP_HASH map
+        // would fail to load (due to trying to redirect to a HASH instead of DEVMAP_HASH).
+        // One must thus tag any BPF_MAP_TYPE_DEVMAP_HASH + bpf_redirect_map() using
+        // programs as being 5.4+...
+        return  BPF_MAP_TYPE_HASH;
+    }
+    // No sanitization is required.
+    return type;
+}
+
+static bool pinProg(const borrowed_fd& fd, const struct bpf_prog_def& progDef) {
+    int ret;
+    if (progDef.create_location[0]) {
+        ret = bpfFdPin(fd, progDef.create_location);
+        if (ret) {
+            const int err = errno;
+            ALOGE("create %s -> %d [%d:%s]", progDef.create_location, ret, err, strerror(err));
+            return false;
+        }
+        ret = renameat2(AT_FDCWD, progDef.create_location,
+                        AT_FDCWD, progDef.pin_location, RENAME_NOREPLACE);
+        if (ret) {
+            const int err = errno;
+            ALOGE("rename %s %s -> %d [%d:%s]", progDef.create_location, progDef.pin_location, ret,
+                  err, strerror(err));
+            return false;
+        }
+    } else {
+        ret = bpfFdPin(fd, progDef.pin_location);
+        if (ret) {
+            const int err = errno;
+            ALOGE("create %s -> %d [%d:%s]", progDef.pin_location, ret, err, strerror(err));
+            return false;
+        }
+    }
+    if (chmod(progDef.pin_location, 0440)) {
+        const int err = errno;
+        ALOGE("chmod %s 0440 -> [%d:%s]", progDef.pin_location, err, strerror(err));
+        return false;
+    }
+    if (chown(progDef.pin_location, (uid_t)progDef.uid,
+              (gid_t)progDef.gid)) {
+        const int err = errno;
+        ALOGE("chown %s %u %u -> [%d:%s]", progDef.pin_location, progDef.uid,
+              progDef.gid, err, strerror(err));
+        return false;
+    }
+    return true;
+}
+
+static bool validateProg(const borrowed_fd& fd, const char* const progPinLoc) {
+    if (!isAtLeastKernelVersion(4, 14)) {
+        return true;
+    }
+    int progId = bpfGetFdProgId(fd);
+    if (progId == -1) {
+        const int err = errno;
+        ALOGE("bpfGetFdProgId failed, errno: %d", err);
+        return false;
+    }
+
+    int jitLen = bpfGetFdJitProgLen(fd);
+    if (jitLen == -1) {
+        const int err = errno;
+        ALOGE("bpfGetFdJitProgLen failed, ret: %d", err);
+        return false;
+    }
+
+    int xlatLen = bpfGetFdXlatProgLen(fd);
+    if (xlatLen == -1) {
+        const int err = errno;
+        ALOGE("bpfGetFdXlatProgLen failed, ret: %d", err);
+        return false;
+    }
+    if (!isUser) ALOGD("prog %s id %d len jit:%d xlat:%d", progPinLoc, progId, jitLen, xlatLen);
+
+    if (!jitLen && api_level_full >= NETBPFLOAD_25Q2_VER) {
+        ALOGE("Kernel eBPF JIT failure for %s", progPinLoc);
+        return false;
+    }
+    return true;
+}
+
+static enum bpf_attach_type fixup_attach(enum bpf_prog_type prog_type, enum bpf_attach_type expected_attach_type) {
+    if (!isAtLeastKernelVersion(4, 19))
+        if (prog_type == BPF_PROG_TYPE_CGROUP_SKB)
+            if (expected_attach_type == BPF_CGROUP_INET_EGRESS)
+                return BPF_CGROUP_INET_INGRESS; // aka BPF_PROG_ATTACH_TYPE_DEFAULT
+    return expected_attach_type;
+}
+
+static bool prepareLoadMaps(const struct bpf_object* obj, const span<const struct bpf_map_def> md) {
+    for (unsigned i = 0; i < md.size(); i++) {
+        struct bpf_map* m = bpf_object__find_map_by_name(obj, md[i].name());
+        if (!m) {
+            ALOGE("bpf_object does not contain map: %s", md[i].name());
+            return false;
+        }
+
+        if (api_level_full < md[i].min_api_level_full ||
+            api_level_full >= md[i].max_api_level_full) {
+            ALOGD("skipping map %s: api %d is outside required range [%d, %d)",
+                  md[i].name(), api_level_full,
+                  md[i].min_api_level_full, md[i].max_api_level_full);
+            bpf_map__set_autocreate(m, false);
+            continue;
+        }
+
+        if (kernelVer < md[i].min_kver || kernelVer >= md[i].max_kver) {
+            ALOGD("skipping map %s: kernel version 0x%x is outside required range [0x%x, 0x%x)",
+                  md[i].name(), kernelVer, md[i].min_kver, md[i].max_kver);
+            bpf_map__set_autocreate(m, false);
+            continue;
+        }
+
+        bpf_map__set_type(m, sanitizeMapType(md[i].type));
+        bpf_map__set_map_flags(m, sanitizeMapFlags(md[i].map_flags));
+    }
+    return true;
+}
+
+static bool prepareLoadProgs(const struct bpf_object* obj, const vector<codeSection>& cs) {
+    for (unsigned i = 0; i < cs.size(); i++) {
+        struct bpf_program* prog = bpf_object__find_program_by_name(obj, cs[i].program_name);
+        if (!prog) {
+            ALOGE("bpf_object does not contain program: %s", cs[i].program_name);
+            return false;
+        }
+
+        unsigned min_kver = cs[i].prog_def->min_kver;
+        unsigned max_kver = cs[i].prog_def->max_kver;
+        if (kernelVer < min_kver || kernelVer >= max_kver) {
+            ALOGD("skipping prog %s: kernel version 0x%x is outside required range [0x%x, 0x%x)",
+                  cs[i].prog_def->name(), kernelVer, min_kver, max_kver);
+            bpf_program__set_autoload(prog, false);
+            continue;
+        }
+
+        if (api_level_full < cs[i].prog_def->min_api_level_full ||
+            api_level_full >= cs[i].prog_def->max_api_level_full) {
+            ALOGD("skipping prog %s: api %d is outside required range [%d, %d)",
+                  cs[i].prog_def->name(), api_level_full,
+                  cs[i].prog_def->min_api_level_full, cs[i].prog_def->max_api_level_full);
+            bpf_program__set_autoload(prog, false);
+            continue;
+        }
+
+        if (cs[i].prog_def->optional && !hasKtimeGetBootNs) {
+            ALOGD("skipping optional prog %s: no ktime_get_boot_ns()", cs[i].prog_def->name());
+            bpf_program__set_autoload(prog, false);
+            continue;
+        }
+
+        bpf_program__set_type(prog, cs[i].prog_def->type);
+        bpf_program__set_expected_attach_type(prog, fixup_attach(cs[i].prog_def->type, cs[i].prog_def->attach_type));
+    }
+    return true;
+}
+
+static bool pinMaps(const struct bpf_object* obj, const span<const struct bpf_map_def> md) {
+    for (unsigned i = 0; i < md.size(); i++) {
+        struct bpf_map* m = bpf_object__find_map_by_name(obj, md[i].name());
+        if (!m) {
+            ALOGE("bpf_object does not contain map: %s", md[i].name());
+            return false;
+        }
+        // This map was skipped
+        if (!bpf_map__autocreate(m)) continue;
+
+        if (access(md[i].pin_location, F_OK) == 0) {
+            ALOGE("Reusing map is not supported: %s", md[i].name());
+            return false;
+        }
+
+        if (!pinMap(bpf_map__fd(m), md[i])) return false;
+    }
+    return true;
+}
+
+static bool pinProgs(const struct bpf_object * obj,
+                     const vector<codeSection>& cs) {
+    for (unsigned i = 0; i < cs.size(); i++) {
+        struct bpf_program* prog = bpf_object__find_program_by_name(obj, cs[i].program_name);
+        if (!prog) {
+            ALOGE("bpf_object does not contain program: %s", cs[i].program_name);
+            return false;
+        }
+        // This program was skipped
+        if (!bpf_program__autoload(prog)) continue;
+
+        if (access(cs[i].prog_def->pin_location, F_OK) == 0) {
+            // TODO: Skip loading lower priority program
+            ALOGI("Higher priority program is already pinned, skipping %s", cs[i].prog_def->name());
+            continue;
+        }
+
+        int fd = bpf_program__fd(prog);
+        if (!pinProg(fd, *cs[i].prog_def)) return false;
+        if (!validateProg(fd, cs[i].prog_def->pin_location)) return false;
+    }
+    return true;
+}
+
+static bool loadProg(const char* const elfPath) {
+    ElfObject elfObj(elfPath);
+    span<const struct bpf_map_def> md;
+    vector<codeSection> cs;
+
+    LIBBPF_OPTS(bpf_object_open_opts, opts,
+        .bpf_token_path = "",
+    );
+    struct bpf_object* obj = bpf_object__open_file(elfPath, &opts);
+    if (!obj) return false;
+    auto objGuard = base::make_scope_guard([&obj] { bpf_object__close(obj); });
+
+    if (!elfObj.readSectionByName(".android_maps", md)) return false;
+
+    if (!prepareLoadMaps(obj, md)) return false;
+
+    if (!readCodeSections(elfObj, cs)) return false;
+
+    if (!prepareLoadProgs(obj, cs)) return false;
+
+    if (bpf_object__load(obj)) return false;
+
+    // On Linux Kernels older than 4.18 BPF_BTF_LOAD command doesn't exist.
+    if (isAtLeastKernelVersion(4, 19) && bpf_object__btf_fd(obj) < 0) return false;
+
+    if (!pinMaps(obj, md)) return false;
+
+    if (!pinProgs(obj, cs)) return false;
+
+    return true;
+}
+
+static bool exists(const char* const path) {
+    int v = access(path, F_OK);
+    if (!v) return true;
+    if (errno == ENOENT) return false;
+    ALOGE("FATAL: access(%s, F_OK) -> %d [%d:%s]", path, v, errno, strerror(errno));
+    abort();  // can only hit this if permissions (likely selinux) are screwed up
+}
+
+static bool loadObject(const char* const progPath) {
+    if (!loadProg(progPath)) {
+        ALOGE("Failed to load object: %s", progPath);
+        return false;
+    }
+    ALOGD("Loaded object: %s", progPath);
+    return true;
+}
+
+#define APEXROOT "/apex/com.android.tethering"
+#define BPFROOT APEXROOT "/etc/bpf/mainline/"
+
+static bool loadAllObjects() {
+    // Enable on kernels that have the BPF CFI backports, see: b/488034908
+    // b/494690861: funcs may trigger Real-time Kernel Protection (RKP)
+    bool funcs = isAtLeast26Q2 && isAtLeastKernelVersion(6, 6, 118);
+    if (funcs) {
+        if (!loadObject(BPFROOT "offload@funcs.o")) return false;
+        if (!loadObject(BPFROOT "test@funcs.o")) return false;
+        if (!loadObject(BPFROOT "clatd@funcs.o")) return false;
+        if (!loadObject(BPFROOT "dscpPolicy@funcs.o")) return false;
+        if (!loadObject(BPFROOT "netd@funcs.o")) return false;
+    } else {
+        if (!loadObject(BPFROOT "offload.o")) return false;
+        if (!loadObject(BPFROOT "test.o")) return false;
+        if (!loadObject(BPFROOT "clatd.o")) return false;
+        if (!loadObject(BPFROOT "dscpPolicy.o")) return false;
+        if (!loadObject(BPFROOT "netd.o")) return false;
+    }
+    return true;
+}
+
+static bool createDir(const char* const dir) {
+    mode_t prevUmask = umask(0);
+
+    if (mkdir(dir, S_ISVTX | S_IRWXU | S_IRWXG | S_IRWXO) && errno != EEXIST) {
+        umask(prevUmask); // cannot fail
+        ALOGE("Failed to create directory: %s, err: %s", dir, std::strerror(errno));
+        return false;
+    }
+
+    umask(prevUmask);
+    return true;
+}
+
+// Technically 'value' doesn't need to be newline terminated, but it's best
+// to include a newline to match 'echo "value" > /proc/sys/...foo' behaviour,
+// which is usually how kernel devs test the actual sysctl interfaces.
+static bool writeFile(const char *filename, const char *value) {
+    unique_fd fd(open(filename, O_WRONLY | O_CLOEXEC));
+    if (fd < 0) {
+        ALOGE("open('%s', O_WRONLY | O_CLOEXEC) -> %s", filename, strerror(errno));
+        return false;
+    }
+    int len = strlen(value);
+    int v = write(fd, value, len);
+    if (v < 0) {
+        ALOGE("write('%s', '%s', %d) -> %s", filename, value, len, strerror(errno));
+        return false;
+    }
+    if (v != len) {
+        ALOGE("write('%s', '%s', %d) -> short write [%d]", filename, value, len, v);
+        return false;
+    }
+    return true;
+}
+
+const char * const platformBpfLoader = "/system/bin/bpfloader";
+const char *const uprobestatsBpfLoader =
+    "/apex/com.android.uprobestats/bin/uprobestatsbpfload";
+
+static bool logApexVersion(const char* const apex_pretty_name, const char* const apex_mount_point) {
+    char src_apex[16] = {};
+    if (!isUser) {
+        // man readlink: Upon success, readlink() returns count of bytes placed in the buffer.
+        // Otherwise, it shall return a value of -1, leave buffer unchanged, and set errno.
+        int res = readlink("/system/etc/source_apex_version", src_apex, sizeof(src_apex) - 1);
+        src_apex[res >= 0 ? res : 0] = 0; // forcibly NUL terminate, safe since sizeof-1 above
+    }
+
+    char * found_blockdev = NULL;
+    FILE * f = NULL;
+    char buf[4096];
+
+    f = fopen("/proc/mounts", "re");
+    if (!f) return false;
+
+    // /proc/mounts format: block_device [space] mount_point [space] other stuff... newline
+    while (fgets(buf, sizeof(buf), f)) {
+        char * blockdev = buf;
+        char * space = strchr(blockdev, ' ');
+        if (!space) continue;
+        *space = '\0';
+        char * mntpath = space + 1;
+        space = strchr(mntpath, ' ');
+        if (!space) continue;
+        *space = '\0';
+        if (strcmp(mntpath, apex_mount_point)) continue;
+        found_blockdev = strdup(blockdev);
+        break;
+    }
+    fclose(f);
+    f = NULL;
+
+    if (!found_blockdev) return false;
+    ALOGV("Found %s Apex mounted from blockdev %s", apex_pretty_name, found_blockdev);
+
+    f = fopen("/proc/mounts", "re");
+    if (!f) { free(found_blockdev); return false; }
+
+    int apex_mount_point_len = strlen(apex_mount_point);
+
+    while (fgets(buf, sizeof(buf), f)) {
+        char * blockdev = buf;
+        char * space = strchr(blockdev, ' ');
+        if (!space) continue;
+        *space = '\0';
+        char * mntpath = space + 1;
+        space = strchr(mntpath, ' ');
+        if (!space) continue;
+        *space = '\0';
+        if (strcmp(blockdev, found_blockdev)) continue;
+        if (strncmp(mntpath, apex_mount_point, apex_mount_point_len)) continue;
+        char * at = mntpath + apex_mount_point_len;
+        if (*at != '@') continue;
+        char * ver = at + 1;
+        if (isUser) {
+            ALOGI("%s APEX version %s", apex_pretty_name, ver);
+        } else {
+            ALOGI("%s APEX version %s (system: %s)", apex_pretty_name, ver, src_apex);
+        }
+    }
+    fclose(f);
+    free(found_blockdev);
+    return true;
+}
+
+static int libbpfPrint(enum libbpf_print_level lvl, const char *const formatStr,
+                       va_list argList) {
+#ifndef NETBPFLOAD_VERBOSE_LOG
+    if (lvl != LIBBPF_WARN) return 0;
+#endif
+    int32_t prio;
+    switch (lvl) {
+      case LIBBPF_WARN:
+        prio = ANDROID_LOG_WARN;
+        break;
+      case LIBBPF_INFO:
+        prio = ANDROID_LOG_INFO;
+        break;
+      case LIBBPF_DEBUG:
+        prio = ANDROID_LOG_DEBUG;
+        break;
+    }
+    if (!formatStr) {
+        LOG_PRI(prio, LOG_TAG, "libbpf (null format string)");
+        return 0;
+    }
+
+    // Print each line to avoid being truncated.
+    char *s = NULL;
+    int ret = vasprintf(&s, formatStr, argList);
+    if (ret == -1) {
+        LOG_PRI(prio, LOG_TAG, "libbpf (format failure)");
+        return 0;
+    }
+    int len = strlen(s);
+    if (len && s[len - 1] == '\n')
+        s[len - 1] = 0;
+    vector<string> lines = Split(s, "\n");
+    for (const auto& line : lines) LOG_PRI(prio, LOG_TAG, "%s", line.c_str());
+    free(s);
+    return 0;
+}
+
+static void initHasKtimeGetBootNs() {
+    if (isAtLeastKernelVersion(5, 10)) return;  // present upstream, no need to test for it
+
+    struct bpf_insn insns[] = {
+        {   // BPF_EMIT_CALL(BPF_FUNC_ktime_get_boot_ns): Call helper func bpf_ktime_get_boot_ns()
+            .code = static_cast<__u8>(BPF_JMP | BPF_CALL),
+            .imm = BPF_FUNC_ktime_get_boot_ns,
+        },
+        {   // BPF_MOV64_IMM(BPF_REG_0, 0): Set return value register r0 = 0
+            .code = static_cast<__u8>(BPF_ALU64 | BPF_MOV | BPF_K),
+            .dst_reg = BPF_REG_0,
+            .imm = 0,
+        },
+        {   // BPF_EXIT_INSN(): Exit program
+            .code = static_cast<__u8>(BPF_JMP | BPF_EXIT),
+        },
+    };
+
+    union bpf_attr req = {
+        .prog_type = BPF_PROG_TYPE_SCHED_CLS,
+        .insn_cnt = static_cast<__u32>(sizeof(insns) / sizeof(insns[0])),
+        .insns = ptr_to_u64(insns),
+        .license = ptr_to_u64("Apache 2.0"),
+    };
+
+    unique_fd fd(bpf(BPF_PROG_LOAD, req));
+    hasKtimeGetBootNs = fd.ok();
+    ALOGI("support for bpf_ktime_get_boot_ns(): %s", hasKtimeGetBootNs ? "ok" : strerror(errno));
+}
+
+static int doLoad(char** argv, char * const envp[]) {
+    libbpf_set_print(libbpfPrint);
+
+    const bool runningAsRoot = !getuid();  // true iff U QPR3 or V+
+
+    const int first_api_level = GetIntProperty("ro.board.first_api_level", api_level_full / 100);
+
+    // last in U QPR2 beta1
+    const bool has_platform_bpfloader_rc = exists("/system/etc/init/bpfloader.rc");
+    // first in U QPR2 beta~2
+    const bool has_platform_netbpfload_rc = exists("/system/etc/init/netbpfload.rc");
+
+    {
+        int device_api_level = android_get_device_api_level();
+
+        char sdk_full[PROP_VALUE_MAX] = {};  // only exists from Android 16 / api level 36
+        if (device_api_level >= 36) __system_property_get("ro.build.version.sdk_full", sdk_full);
+
+        char codename[PROP_VALUE_MAX] = {};  // codename is normally REL so only query on 37+
+        if (device_api_level >= 37) __system_property_get("ro.build.version.codename", codename);
+
+        ALOGI("%s api:%d/%s/%s/%d kver:%07x (%s:%uk) libbpf: v%u.%u uid:%u rc:%d%d user:%d%d%d",
+              argv[0], device_api_level, sdk_full, codename, api_level_full,
+              kernelVer, describeArch(), page_size >> 10,
+              libbpf_major_version(), libbpf_minor_version(), getuid(), has_platform_bpfloader_rc,
+              has_platform_netbpfload_rc, isUser, isUserdebug, isEng);
+
+    }
+
+    if (!has_platform_bpfloader_rc && !has_platform_netbpfload_rc) {
+        ALOGE("Unable to find platform's bpfloader & netbpfload init scripts.");
+        return 1;
+    }
+
+    if (has_platform_bpfloader_rc && has_platform_netbpfload_rc) {
+        ALOGE("Platform has *both* bpfloader & netbpfload init scripts.");
+        return 1;
+    }
+
+    logApexVersion("Tethering", "/apex/com.android.tethering");
+
+    if (exists("/apex/com.android.resolv/lib") ||
+        exists("/apex/com.android.resolv/lib64")) {
+        logApexVersion("DnsResolver", "/apex/com.android.resolv");
+        ALOGE("Incorrect DNS Resolver APEX found.");
+        return 2;
+    }
+
+    // both S and T require kernel 4.9 (and eBpf support)
+    // (this also guarantees 'kernelVer' isn't an invalid uninitialized 0)
+    if (!isAtLeastKernelVersion(4, 9)) {
+        ALOGE("Android S & T require kernel 4.9.");
+        return 3;
+    }
+
+    // U bumps the kernel requirement up to 4.14
+    if (isAtLeastU && !isAtLeastKernelVersion(4, 14)) {
+        ALOGE("Android U requires kernel 4.14.");
+        return 4;
+    }
+
+    // V bumps the kernel requirement up to 4.19
+    // see also: //system/netd/tests/kernel_test.cpp TestKernel419
+    if (isAtLeastV && !isAtLeastKernelVersion(4, 19)) {
+        ALOGE("Android V requires kernel 4.19.");
+        return 5;
+    }
+
+    // 25Q2 bumps the kernel requirement up to 5.4
+    // see also: //system/netd/tests/kernel_test.cpp TestKernel54
+    if (isAtLeast25Q2 && !isAtLeastKernelVersion(5, 4)) {
+        ALOGE("Android 25Q2 requires kernel 5.4.");
+        return 6;
+    }
+
+    // 25Q4 bumps the kernel requirement up to 5.10
+    // see also: //system/netd/tests/kernel_test.cpp TestKernel510
+    if (isAtLeast25Q4 && !isAtLeastKernelVersion(5, 10)) {
+        ALOGE("Android 25Q4 requires kernel 5.10.");
+        return 7;
+    }
+
+    // 26Q3 bumps the kernel requirement up to 5.15
+    if (isAtLeast26Q3 && !isAtLeastKernelVersion(5, 15)) {
+        ALOGE("Android 26Q3 requires kernel 5.15.");
+        return 7;
+    }
+
+    // 27Q2 bumps the kernel requirement up to 6.1
+    if (isAtLeast27Q2 && !isAtLeastKernelVersion(6, 1)) {
+        ALOGE("Android 27Q2 requires kernel 6.1.");
+        return 7;
+    }
+
+    // Technically already required by U, but only enforce on V+
+    // see also: //system/netd/tests/kernel_test.cpp TestKernel64Bit
+    if (isAtLeastV && isKernel32Bit() && isAtLeastKernelVersion(5, 16)) {
+        ALOGE("Android V+ platform with 32 bit kernel version >= 5.16.0 is unsupported");
+        if (!isTV()) return 8;
+    }
+
+    if (isKernel32Bit() && isAtLeast25Q2) {
+        ALOGE("Android 25Q2 requires 64 bit kernel.");
+        return 9;
+    }
+
+    // 6.6 is highest version supported by Android V, so this is effectively W+ (sdk=36+)
+    if (isKernel32Bit() && isAtLeastKernelVersion(6, 7)) {
+        ALOGE("Android platform with 32 bit kernel version >= 6.7.0 is unsupported");
+        return 10;
+    }
+
+    // Various known ABI layout issues, particularly wrt. bpf and ipsec/xfrm.
+    if (isAtLeastV && isKernel32Bit() && isX86()) {
+        ALOGE("Android V requires X86 kernel to be 64-bit.");
+        if (!isTV()) return 11;
+    }
+
+    if (isAtLeastV) {
+        bool bad = false;
+
+        if (!isLtsKernel()) {
+            ALOGW("Android V+ only supports LTS kernels.");
+            bad = true;
+        }
+
+#define REQUIRE(maj, min, sub) \
+        if (isKernelVersion(maj, min) && !isAtLeastKernelVersion(maj, min, sub)) { \
+            ALOGW("Android V+ requires %d.%d kernel to be %d.%d.%d+.", maj, min, maj, min, sub); \
+            bad = true; \
+        }
+
+        REQUIRE(4, 19, 236)
+        REQUIRE(5, 4, 186)
+        REQUIRE(5, 10, 199)
+        REQUIRE(5, 15, 136)
+        REQUIRE(6, 1, 57)
+        REQUIRE(6, 6, 0)
+        REQUIRE(6, 12, 0)
+        REQUIRE(6, 18, 9)
+        // REQUIRE(7, 3, 0)
+
+#undef REQUIRE
+
+        if (bad) {
+            ALOGE("Unsupported kernel version (%07x).", kernelVer);
+        }
+    }
+
+    /* Android 14/U should only launch on 64-bit kernels
+     *   T launches on 5.10/5.15
+     *   U launches on 5.15/6.1
+     * So >=5.16 implies isKernel64Bit()
+     *
+     * We thus added a test to V VTS which requires 5.16+ devices to use 64-bit kernels.
+     *
+     * Starting with Android V, which is the first to support a post 6.1 Linux Kernel,
+     * we also require 64-bit userspace.
+     *
+     * There are various known issues with 32-bit userspace talking to various
+     * kernel interfaces (especially CAP_NET_ADMIN ones) on a 64-bit kernel.
+     * Some of these have userspace or kernel workarounds/hacks.
+     * Some of them don't...
+     * We're going to be removing the hacks.
+     * (for example "ANDROID: xfrm: remove in_compat_syscall() checks").
+     * Note: this check/enforcement only applies to *system* userspace code,
+     * it does not affect unprivileged apps, the 32-on-64 compatibility
+     * problems are AFAIK limited to various CAP_NET_ADMIN protected interfaces.
+     *
+     * Additionally the 32-bit kernel jit support is poor,
+     * and 32-bit userspace on 64-bit kernel bpf ringbuffer compatibility is broken.
+     * Note, however, that TV and Wear devices will continue to support 32-bit userspace
+     * on ARM64.
+     */
+    if (isUserspace32bit() && isAtLeastKernelVersion(6, 2)) {
+        // Stuff won't work reliably, but...
+        if (isArm() && (isTV() || isWear())) {
+            // exempt Arm TV or Wear devices (arm32 ABI is far less problematic than x86-32)
+            ALOGW("[Arm TV/Wear] 32-bit userspace unsupported on 6.2+ kernels.");
+        } else if (first_api_level <= 33 /*T*/ && isArm()) {
+            // also exempt Arm devices upgrading with major kernel rev from T-
+            // might possibly be better for them to run with a newer kernel...
+            ALOGW("[Arm KernelUpRev] 32-bit userspace unsupported on 6.2+ kernels.");
+        } else if (isArm()) {
+            ALOGE("[Arm] 64-bit userspace required on 6.2+ kernels (%d).", first_api_level);
+            return 12;
+        } else { // x86 since RiscV cannot be 32-bit
+            ALOGE("[x86] 64-bit userspace required on 6.2+ kernels.");
+            return 13;
+        }
+    }
+
+    // Linux 6.12 was an LTS released at the end of 2024 (Nov 17),
+    // and was first supported by Android 16 / 25Q2 (released in June 2025).
+    // The next Linux LTS should be released near the end of 2025,
+    // and will likely be 6.18.
+    // Since officially Android only supports LTS, 6.13+ really means 6.18+,
+    // and won't be supported before 2026, most likely Android 17 / 26Q2.
+    // 6.13+ (implying 26Q2+) requires 64-bit userspace.
+    if (isUserspace32bit() && isAtLeastKernelVersion(6, 13)) {
+        // due to previous check only reachable on Arm && (<=T kernel uprev || TV || Wear)
+        ALOGE("64-bit userspace required on 6.13+ kernels.");
+        return 14;
+    }
+
+    if (isAtLeast25Q2) {
+        FILE * f = fopen("/system/etc/init/netbpfload.rc", "re");
+        if (!f) {
+            ALOGE("failure opening /system/etc/init/netbpfload.rc");
+            return 15;
+        }
+        int y = -1, q = -1, a = -1, b = -1, c = -1;
+        int v = fscanf(f, "# %d %d %d %d %d #", &y, &q, &a, &b, &c);
+        fclose(f);
+        // y = year, q = quarter, a = major sdk, b = minor sdk
+        int abc = a * 100 + b * 10 + c * 2;
+        if ((api_level_full & ~1) == abc) {  // bottom bit means unreleased, ignore it
+            ALOGI("detected %d of 5: %dQ%d api:%d.%d.%d=%d", v, y, q, a, b, c, abc);
+        } else {
+            // it did not match, presumably we upgraded due to apex version
+            int yy = y;
+            int qq = q + 1;
+            if (qq == 5) { qq = 1; yy++; };
+            ALOGI("parsed %d of 5: %dQ%d -> %dQ%d+ api:%d.%d.%d=%d -> %d",
+                  v, y, q, yy, qq, a, b, c, abc, api_level_full & ~1);
+        }
+        if (v != 5) return 16;
+        if (y < 2025 || y > 2099) return 17;
+        if (q < 1 || q > 4) return 18;
+        if (a < 36) return 19;
+        if (b < 0 || b > 4) return 20;
+        if (c < 0) return 21;
+    }
+
+    // Ensure we can determine the Android build type.
+    if (!isEng && !isUser && !isUserdebug) {
+        ALOGE("Failed to determine the build type.");
+        return 22;
+    }
+
+    if (runningAsRoot) {
+        // Note: writing this proc file requires being root (always the case on V+)
+
+        // Linux 5.16-rc1 changed the default to 2 (disabled but changeable),
+        // but we need 0 (enabled)
+        // (this writeFile is known to fail on at least 4.19, but always defaults to 0 on
+        // pre-5.13, on 5.13+ it depends on CONFIG_BPF_UNPRIV_DEFAULT_OFF)
+        if (!writeFile("/proc/sys/kernel/unprivileged_bpf_disabled", "0\n") &&
+            isAtLeastKernelVersion(5, 13)) return 23;
+    }
+
+    if (isAtLeastU) {
+        // Note: writing these proc files requires CAP_NET_ADMIN
+        // and sepolicy which is only present on U+,
+        // on Android T and earlier versions they're written from the 'load_bpf_programs'
+        // trigger (ie. by init itself) instead.
+
+        // Enable the eBPF JIT -- but do note that on 64-bit kernels it is likely
+        // already force enabled by the kernel config option BPF_JIT_ALWAYS_ON.
+        // (Note: this (open) will fail with ENOENT 'No such file or directory' if
+        //  kernel does not have CONFIG_BPF_JIT=y)
+        // BPF_JIT is required by R VINTF (which means 4.14/4.19/5.4 kernels),
+        // but 4.14/4.19 were released with P & Q, and only 5.4 is new in R+.
+        if (!writeFile("/proc/sys/net/core/bpf_jit_enable", "1\n")) return 24;
+
+        // Enable JIT kallsyms export for privileged users only
+        // (Note: this (open) will fail with ENOENT 'No such file or directory' if
+        //  kernel does not have CONFIG_HAVE_EBPF_JIT=y)
+        if (!writeFile("/proc/sys/net/core/bpf_jit_kallsyms", "1\n")) return 25;
+    }
+
+    // Create all the pin subdirectories
+    // (this must be done first to allow create_location and pin_subdir functionality,
+    //  which could otherwise fail with ENOENT during object pinning or renaming,
+    //  due to ordering issues)
+    if (!createDir("/sys/fs/bpf/tethering")) return 26;
+    // This is technically T+ but S also needs it for the 'mainline_done' file.
+    if (!createDir("/sys/fs/bpf/netd_shared")) return 27;
+
+    if (isAtLeastT) {
+        if (!createDir("/sys/fs/bpf/netd_readonly")) return 28;
+        if (!createDir("/sys/fs/bpf/net_shared")) return 29;
+        if (!createDir("/sys/fs/bpf/net_private")) return 30;
+
+        // This one is primarily meant for triggering genfscon rules.
+        if (!createDir("/sys/fs/bpf/loader")) return 31;
+    }
+
+    if (runningAsRoot) {  // implies U QPR3+ and kernel 4.14+
+        // There should not be any programs or maps yet
+        errno = 0;
+        uint32_t progId = bpfGetNextProgId(0);  // expect 0 with errno == ENOENT
+        if (progId || errno != ENOENT) {
+            ALOGE("bpfGetNextProgId(zero) returned %u (errno %d)", progId, errno);
+            return 32;
+        }
+        errno = 0;
+        uint32_t mapId = bpfGetNextMapId(0);  // expect 0 with errno == ENOENT
+        if (mapId || errno != ENOENT) {
+            ALOGE("bpfGetNextMapId(zero) returned %u (errno %d)", mapId, errno);
+            return 33;
+        }
+    } else if (isAtLeastKernelVersion(4, 14)) {  // implies S through U QPR2
+        // bpfGetNext{Prog,Map}Id require 4.14+
+        // furthermore since we're not running as root, we're not the initial
+        // platform bpfloader, so there may already be some maps & programs.
+        uint32_t mapId = 0;
+        while (true) {
+            errno = 0;
+            uint32_t next = bpfGetNextMapId(mapId);
+            if (!next && errno == ENOENT) break;
+            if (next <= mapId) {
+                ALOGE("bpfGetNextMapId(%u) returned %u errno %d", mapId, next, errno);
+                return 34;
+            }
+            mapId = next;
+        }
+        // mapId is now the last map id, creating a new map should change that
+        unique_fd map(createMap(BPF_MAP_TYPE_ARRAY, sizeof(int), sizeof(int), 1, 0));
+        errno = 0;
+        uint32_t next = bpfGetNextMapId(mapId);
+        if (next <= mapId) {
+            // We should fail here on Xiaomi S 4.14.180 due to kernel uapi bug,
+            // which causes bpfGetNextMapId to behave as bpfGetNextProgId,
+            // and thus it should return 0 with errno == ENOENT.
+            ALOGE("bpfGetNextMapId(final %u) returned %u errno %d", mapId, next, errno);
+            if (next || errno != ENOENT) return 35;
+            if (isAtLeastT || isAtLeastKernelVersion(4, 20)) return 36;
+            // implies Android S with 4.14 or 4.19 kernel
+            ALOGW("Detected kernel with invalid BPF UAPI - disabling mainline use of eBPF.");
+            // leave a flag that we're 'done'
+            if (!createDir("/sys/fs/bpf/netd_shared/mainline_done")) return 37;
+            return 0;
+        }
+    } else {  // implies S/T with 4.9 kernel
+        // nothing we can do.
+    }
+
+    // Move netbpfload to the root cgroup (/sys/fs/cgroup/cgroup.procs) so that
+    // get_obj_cgroup_from_current() returns NULL and BPF maps get map->objcg = NULL.
+    if (!writeFile("/sys/fs/cgroup/cgroup.procs", std::to_string(getpid()).c_str())) {
+        ALOGW("Failed to escape to root memcg!");
+    }
+
+    initHasKtimeGetBootNs();
+
+    auto start = steady_clock::now();
+    // Load all ELF objects, create programs and maps, and pin them
+    if (!loadAllObjects()) {
+        ALOGE("=== CRITICAL FAILURE LOADING BPF PROGRAMS ===");
+        ALOGE("If this triggers reliably, you're probably missing kernel options or patches.");
+        ALOGE("If this triggers randomly, you might be hitting some memory allocation "
+              "problems or startup script race.");
+        ALOGE("--- DO NOT EXPECT SYSTEM TO BOOT SUCCESSFULLY ---");
+        sleep(20);
+        return 38;
+    }
+
+    auto end = steady_clock::now();
+    auto timeTaken = duration_cast<milliseconds>(end - start).count();
+    ALOGD("Loaded total objects took %lld ms", timeTaken);
+    {
+        uint32_t key = BPF_KERNEL_STATS_MAP_KEY_TOTAL_OBJS_LOAD_TIME_MS;
+        if (writeToMapEntry(bpfKernelStatsMapFd, &key, &timeTaken, BPF_ANY)) {
+            ALOGE("Failed to write object load time to kernel stats map, err: [%d, %s]",
+                  errno, strerror(errno));
+            return 39;
+        }
+
+        uint32_t value = 123;
+        key = BPF_KERNEL_STATS_MAP_KEY_UBSAN_BUG;
+        if (writeToMapEntry(bpfKernelStatsMapFd, &key, &value, BPF_ANY)) {
+            ALOGE("Critical kernel bug - failure to write into index 1 of 2 element bpf map array."
+                  "[%d, %s]", errno, strerror(errno));
+            if (isAtLeastT) return 40;
+        }
+    }
+
+    // leave a flag that we're done
+    if (!createDir("/sys/fs/bpf/netd_shared/mainline_done")) return 41;
+
+    // platform bpfloader will only succeed when run as root
+    if (!runningAsRoot) {
+        // unreachable on U QPR3+ which always runs netbpfload as root
+
+        ALOGI("mainline done, no need to transfer control to platform bpf loader.");
+        return 0;
+    }
+
+    // unreachable before U QPR3
+    if (exists(uprobestatsBpfLoader)) {
+      ALOGI("done, transferring control to uprobestatsbpfload.");
+      const char *args[] = {
+          uprobestatsBpfLoader,
+          NULL,
+      };
+      execve(args[0], (char **)args, envp);
+      ALOGI("unable to execute uprobestatsbpfload, transferring control to "
+            "platform bpfloader.");
+    }
+
+    // platform BpfLoader *needs* to run as root
+    const char * args[] = { platformBpfLoader, NULL, };
+    execve(args[0], (char**)args, envp);
+    ALOGE("FATAL: execve('%s'): %d[%s]", platformBpfLoader, errno, strerror(errno));
+    return 42;
+}
+
+}  // namespace bpf
+}  // namespace android
+
+int main(int argc, char** argv, char * const envp[]) {
+    if (android::bpf::isAtLeastT) {
+        InitLogging(argv, &KernelLogger);
+    } else {
+        // S lacks the sepolicy to make non-root uid KernelLogger viable
+        InitLogging(argv);
+    }
+
+    // U QPR3+: we should never be run twice -- exit if bpf.progs_loaded is already set.
+    if (GetIntProperty("bpf.progs_loaded", 0) && !getuid()) {
+        ALOGE("bpf.progs_loaded already set to 1 - exiting.");
+        return 0;
+    }
+
+    if (argc == 2 && !strcmp(argv[1], "done")) {
+        // we're being re-exec'ed from platform bpfloader to 'finalize' things
+        if (!SetProperty("bpf.progs_loaded", "1")) {
+            ALOGE("Failed to set bpf.progs_loaded property to 1.");
+            return 125;
+        }
+        ALOGI("success.");
+        return 0;
+    }
+
+    // Normal 'initial' entry point
+    return android::bpf::doLoad(argv, envp);
+}

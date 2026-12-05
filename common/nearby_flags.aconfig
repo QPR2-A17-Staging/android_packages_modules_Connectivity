@@ -1,0 +1,18 @@
+package: "com.android.nearby.flags"
+container: "com.android.tethering"
+
+flag {
+    name: "powered_off_finding"
+    is_exported: true
+    namespace: "nearby"
+    description: "Controls whether the Powered Off Finding feature is enabled"
+    bug: "307898240"
+}
+
+flag {
+    name: "powered_off_finding_callbacks"
+    is_exported: true
+    namespace: "nearby"
+    description: "Gate the Powered Off Finding Callback APIs"
+    bug: "518927340"
+}

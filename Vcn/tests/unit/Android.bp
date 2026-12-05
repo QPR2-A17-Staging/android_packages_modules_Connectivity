@@ -1,0 +1,98 @@
+//########################################################################
+// Build FrameworksVcnTests package
+//########################################################################
+
+package {
+    default_team: "trendy_team_enigma",
+    // See: http://go/android-license-faq
+    // A large-scale-change added 'default_applicable_licenses' to import
+    // all of the 'license_kinds' from "Android-Apache-2.0"
+    // to get the below license kinds:
+    //   SPDX-license-identifier-Apache-2.0
+    default_applicable_licenses: ["Android-Apache-2.0"],
+}
+
+android_library {
+    name: "FrameworksVcnTestsLib",
+    min_sdk_version: "36",
+    // For accessing @hide framework-connectivity classes and utilities (e.g. PersistableBundleUtils)
+    defaults: [
+        "framework-connectivity-internal-test-defaults",
+    ],
+    srcs: [
+        "java/**/*.java",
+        "java/**/*.kt",
+    ],
+    static_libs: [
+        "androidx.test.rules",
+        "frameworks-base-testutils",
+        "framework-protos",
+        "mockito-target-minus-junit4",
+        "modules-utils-locallog",
+        "net-tests-utils",
+        "platform-test-annotations",
+        "service-connectivity-b-pre-jarjar",
+        "service-connectivity-tiramisu-pre-jarjar",
+        "flag-junit",
+    ],
+    libs: [
+        "services.core",
+        "android.test.runner.stubs",
+        "android.test.base.stubs",
+        "android.test.mock.stubs",
+    ],
+    visibility: ["//visibility:private"],
+}
+
+// Generating jarjar rules to overwrite all the test code
+java_genrule {
+    name: "frameworks-vcn-tests-lib-jarjar-gen",
+    tool_files: [
+        ":FrameworksVcnTestsLib{.jar}",
+        ":net-tests-jarjar-excludes",
+    ],
+    tools: [
+        "jarjar-rules-generator",
+    ],
+    out: ["frameworks-vcn-tests-lib-jarjar-rules.txt"],
+    cmd: "$(location jarjar-rules-generator) " +
+        "$(location :FrameworksVcnTestsLib{.jar}) " +
+        "--prefix android.net.connectivity " +
+        "--excludes $(location :net-tests-jarjar-excludes) " +
+        "--output $(out)",
+    visibility: ["//visibility:private"],
+}
+
+// Merging two jarjar rules: one for the test code and the other for the functional code
+java_genrule {
+    name: "frameworks-vcn-tests-jarjar-rules",
+    defaults: ["jarjar-rules-combine-defaults"],
+    srcs: [
+        ":frameworks-vcn-tests-lib-jarjar-gen",
+        ":connectivity-jarjar-rules",
+    ],
+    out: ["frameworks-vcn-tests-jarjar-rules.txt"],
+    visibility: ["//visibility:private"],
+}
+
+android_test {
+    name: "FrameworksVcnTests",
+    defaults: [
+        "framework-connectivity-internal-test-defaults",
+    ],
+    min_sdk_version: "36",
+    test_suites: [
+        "general-tests",
+        "mts-tethering",
+    ],
+    static_libs: [
+        "FrameworksVcnTestsLib",
+        "services.core",
+    ],
+    jarjar_rules: ":frameworks-vcn-tests-jarjar-rules",
+    libs: [
+        "android.test.runner.stubs",
+        "android.test.base.stubs",
+        "android.test.mock.stubs",
+    ],
+}
